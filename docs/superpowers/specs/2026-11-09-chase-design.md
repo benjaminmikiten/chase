@@ -113,6 +113,8 @@ An **episode** is a stretch of barking that:
 
 Barking that stops (gap greater than `max_gap_seconds`) before reaching the minimum is just barking: it's logged and counted, but it's not an episode.
 
+**Intermittent episodes (added 2026-11-28, ADR 0004):** a stretch also counts as an episode when some `intermittent_window_minutes` (San Antonio: **30**) clock minutes contain at least `intermittent_min_minutes` (**15**) minutes with barking. This catches dogs left out barking on and off for half an hour, which the continuous rule misses. Overlapping stretches from either rule are one episode, and each episode records which rule(s) it met (`triggers`). Both keys are optional; leaving them out turns the rule off.
+
 **Separation (Ben's decision):** two qualifying episodes that are less than `min_separation_minutes` apart (default **10**) are **merged into one episode**. The report shows the gap inside it. This keeps one long bout with a short pause from counting as two "separate" events. The merged episode's audio covers the whole span.
 
 **Tunable by design (Ben's decision):** the thresholds will be adjusted once real data comes in, so the rule engine must not be brittle:

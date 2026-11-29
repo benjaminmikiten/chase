@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -43,4 +44,15 @@ def make_windows(
 
 @pytest.fixture
 def sa_rules() -> RuleConfig:
+    """The San Antonio preset with the intermittent rule off: the continuous rule alone."""
+    return replace(
+        load_preset(PRESETS / "san-antonio.yaml"),
+        intermittent_window_minutes=None,
+        intermittent_min_minutes=None,
+    )
+
+
+@pytest.fixture
+def sa_full() -> RuleConfig:
+    """The San Antonio preset as shipped (continuous + intermittent)."""
     return load_preset(PRESETS / "san-antonio.yaml")

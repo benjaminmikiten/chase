@@ -53,6 +53,11 @@ class Metrics:
         self.heartbeat = Gauge(
             "chase_heartbeat_timestamp_seconds", "Last time audio was processed", registry=r
         )
+        self.mic_silent = Gauge(
+            "chase_mic_silent_seconds",
+            "How long the mic has sent digital silence (muted); 0 while sound arrives",
+            registry=r,
+        )
         self.data_free = Gauge("chase_data_free_bytes", "Free space on the data volume", registry=r)
         self.last_tick_success = Gauge(
             "chase_last_tick_success_timestamp_seconds",

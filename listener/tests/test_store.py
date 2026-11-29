@@ -58,3 +58,19 @@ def test_persists_across_instances(tmp_path):
     path = tmp_path / "chase.sqlite"
     BarkLog(path).save_episode(_episode())
     assert len(BarkLog(path).episodes_between(T0, T0 + timedelta(hours=1))) == 1
+
+
+def test_episode_triggers_round_trip_and_default_for_old_rows(tmp_path):
+    import json
+
+    from chase.config import load_preset
+    from chase.rules import find_episodes
+    from chase.store import _episode_from_json, _episode_to_json
+    from tests.conftest import PRESETS, T0, make_windows
+
+    rules = load_preset(PRESETS / "san-antonio.yaml")
+    (e,) = find_episodes(make_windows(T0, 11 * 60), rules, 0.48)
+    assert _episode_from_json(_episode_to_json(e)) == e
+    old = json.loads(_episode_to_json(e))
+    del old["triggers"]
+    assert _episode_from_json(json.dumps(old)).triggers == ("continuous",)

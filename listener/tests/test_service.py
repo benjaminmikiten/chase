@@ -88,10 +88,18 @@ class Rig:
 
 @pytest.fixture
 def make_rig(tmp_path):
-    def _make(intervals, extra: str = "", clock: Clock | None = None) -> Rig:
+    def _make(
+        intervals, extra: str = "", clock: Clock | None = None, intermittent: bool = False
+    ) -> Rig:
+        # Most tests exercise the continuous rule alone; intermittent=True keeps the preset's.
+        off = (
+            ""
+            if intermittent
+            else ("  intermittent_window_minutes: null\n  intermittent_min_minutes: null\n")
+        )
         cfg = tmp_path / "chase.yaml"
         cfg.write_text(
-            f"rules:\n  preset: san-antonio\n{extra}capture_rate: {RATE}\n"
+            f"rules:\n  preset: san-antonio\n{off}{extra}capture_rate: {RATE}\n"
             f"data_dir: {tmp_path / 'data'}\n"
         )
         settings = load_settings(cfg, PRESETS)
@@ -381,3 +389,107 @@ def test_live_status_survives_a_restart_mid_bout(make_rig, tmp_path):
     snap = again.service.live.snapshot()
     assert snap["run"]["start"] == "2026-11-08T12:00:00Z"
     assert snap["run"]["duration_seconds"] > 4 * 60
+
+
+def _intermittent_intervals(rng, start):
+    """Short bursts every 40 s to 2.5 min, in bouts of varying length and spacing."""
+    out = []
+    t = start
+    for _ in range(rng.randint(2, 3)):
+        t += timedelta(minutes=rng.choice([5, 12, 25, 60]))
+        bout_end = t + timedelta(minutes=rng.choice([10, 20, 35]))
+        while t < bout_end:
+            out.append((t, t + timedelta(seconds=rng.choice([2, 5, 9]))))
+            t += timedelta(seconds=rng.choice([40, 70, 100, 150]))
+    return out
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_live_matches_replay_intermittent_with_restarts(make_rig, seed):
+    import random
+
+    rng = random.Random(seed)
+    clock = Clock(T0)
+    intervals = _intermittent_intervals(rng, T0)
+    rig = make_rig(intervals, clock=clock, intermittent=True)
+    for start, end in intervals:
+        rig.idle(start)
+        rig.feed(start, (end - start).total_seconds() + WIN, tick_every=10)
+        if rng.random() < 0.05:  # restart: new Service on the same log/spool/outbox
+            rig.log.close()
+            rig = make_rig(intervals, clock=clock, intermittent=True)
+    rig.idle(rig.clock.t + timedelta(minutes=45))
+    live_eps, live_vs = _live(rig)
+    replay_eps, replay_vs = _replay(rig)
+    assert [(e.id, e.end, e.triggers) for e in live_eps] == [
+        (e.id, e.end, e.triggers) for e in replay_eps
+    ]
+    assert [(v.id, v.episode_ids) for v in live_vs] == [(v.id, v.episode_ids) for v in replay_vs]
+
+
+def test_intermittent_episode_written_with_triggers(make_rig):
+    intervals = [
+        (T0 + timedelta(minutes=m), T0 + timedelta(minutes=m, seconds=4)) for m in range(0, 30, 2)
+    ]
+    rig = make_rig(intervals, intermittent=True)
+    for a, b in intervals:
+        rig.idle(a)
+        rig.feed(a, (b - a).total_seconds() + WIN, tick_every=10)
+    rig.idle(rig.clock.t + timedelta(minutes=40))
+    assert not (outbox(rig) / "episodes").exists()  # still inside the settle time
+    rig.idle(rig.clock.t + timedelta(minutes=2))
+    (ep,) = (outbox(rig) / "episodes").iterdir()
+    meta = json.loads((ep / "metadata.json").read_text())
+    assert meta["triggers"] == ["intermittent"]
+    assert meta["barking_minutes"] == 15
+
+
+def test_mic_silence_gauge_and_events(make_rig, capsys):
+    rig = make_rig([])
+    rig.feed(T0, 10, loudness_amp=0.1)
+    assert rig.value("chase_mic_silent_seconds") == 0
+    rig.feed(rig.clock.t, 90, loudness_amp=0.0)  # muted: exact zeros
+    assert rig.value("chase_mic_silent_seconds") == pytest.approx(90, abs=2)
+    rig.feed(rig.clock.t, 10, loudness_amp=0.1)
+    assert rig.value("chase_mic_silent_seconds") == 0
+    rig.feed(rig.clock.t, 30, loudness_amp=1e-5)  # -100 dBFS: dither from a muted mic
+    assert rig.value("chase_mic_silent_seconds") == pytest.approx(30, abs=2)
+    rig.feed(rig.clock.t, 10, loudness_amp=0.01)  # -40 dBFS: a quiet yard is still sound
+    assert rig.value("chase_mic_silent_seconds") == 0
+    out = capsys.readouterr().out
+    names = [json.loads(line)["event"] for line in out.splitlines()]
+    assert names.count("mic_silent") == 1
+    assert names.count("mic_sound_resumed") == 1
+
+
+def _stretch(start, minutes=30):
+    """A 4 s burst every other minute for `minutes`: 15 barking minutes per 30."""
+    return [
+        (start + timedelta(minutes=m), start + timedelta(minutes=m, seconds=4))
+        for m in range(0, minutes, 2)
+    ]
+
+
+@pytest.mark.parametrize(("pause", "expected"), [(8, 1), (13, 2)])
+def test_live_matches_replay_when_late_qualifying_stretch_merges(make_rig, pause, expected):
+    # Episode A, then bursts that start `pause` minutes after A ends but only add up to an
+    # intermittent episode ~28 minutes later. Within min_separation they must merge into A, which
+    # live can only get right if it waits the full intermittent settle before finalizing A.
+    a = _stretch(T0)
+    a_end = a[-1][1] + timedelta(seconds=WIN)
+    b = _stretch(a_end + timedelta(minutes=pause))
+    intervals = a + b
+    rig = make_rig(intervals, intermittent=True)
+    for start, end in intervals:
+        rig.idle(start)
+        rig.feed(start, (end - start).total_seconds() + WIN, tick_every=10)
+    rig.idle(rig.clock.t + timedelta(minutes=45))
+    live_eps, live_vs = _live(rig)
+    replay_eps, replay_vs = _replay(rig)
+    assert len(replay_eps) == expected
+    assert [(e.id, e.end, e.merged_from) for e in live_eps] == [
+        (e.id, e.end, e.merged_from) for e in replay_eps
+    ]
+    if expected == 1:
+        assert live_eps[0].merged_from == 2
+    assert [(v.id, v.episode_ids) for v in live_vs] == [(v.id, v.episode_ids) for v in replay_vs]

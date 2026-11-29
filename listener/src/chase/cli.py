@@ -66,7 +66,8 @@ def replay(settings: Settings, preset: Path | None, since: date | None, until: d
         print(
             f"  episode {e.id}: {_fmt(e.start, tz)} - {_fmt(e.end, tz)}, "
             f"{e.duration_seconds / 60:.1f} min, {e.barking_seconds / 60:.1f} min barking, "
-            f"~{e.bark_count} bursts, merged_from={e.merged_from}"
+            f"{e.barking_minutes} barking minutes, ~{e.bark_count} bursts, "
+            f"{'+'.join(e.triggers)}, merged_from={e.merged_from}"
         )
     for v in violations:
         print(f"  violation {v.id} (rev {v.revision}): {', '.join(v.episode_ids)}")
