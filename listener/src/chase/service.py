@@ -28,7 +28,14 @@ from chase.evidence import iso, prune_backlog, write_backlog_clip, write_episode
 from chase.live import LiveStatus
 from chase.metrics import Metrics
 from chase.model import BarkWindow, Episode, RunStatus, Violation
-from chase.rules import assign_violations, bursts, current_run, finalized, find_episodes
+from chase.rules import (
+    assign_violations,
+    bursts,
+    current_run,
+    finalized,
+    find_episodes,
+    lookback_margin_seconds,
+)
 from chase.store import BarkLog
 
 logger = logging.getLogger(__name__)
@@ -41,6 +48,12 @@ CLOCK_JUMP_SECONDS = 2.0
 BACKLOG_CLIP = timedelta(seconds=5)
 BACKLOG_EVERY = timedelta(seconds=60)
 _VIOLATION_LOOKBACK = timedelta(hours=48)
+# A muted mic (the TONOR's touch button) sends digital silence: exact zeros in a quick test
+# (2026-11-28), maybe a little dither when it stays muted. Outdoors the quietest second measured
+# was about -37 dBFS, so anything under -80 is the mic, not the yard. Log an event once it has
+# been silent this long; the Grafana alert decides when to page.
+MIC_SILENT_DBFS = -80.0
+MIC_SILENT_EVENT = timedelta(seconds=60)
 # How far back the live page looks for a bout already in progress at startup.
 _LIVE_LOOKBACK = timedelta(hours=6)
 
@@ -81,6 +94,8 @@ class Service:
         self._t0: datetime | None = None
         self._written = 0
         self._windower: Windower | None = None
+        self._last_sound: datetime | None = None  # end of the last window that wasn't all zeros
+        self._silence_announced = False
         metrics.episodes_per_window.set(self.rules.episodes_per_window)
         now = clock()
         self.live = LiveStatus(
@@ -92,6 +107,7 @@ class Service:
     def on_window(
         self, start: datetime, end: datetime, audio_16k: np.ndarray, audio_native: np.ndarray
     ) -> None:
+        self._track_silence(start, end, audio_native)
         try:
             score = self.detector.score(audio_16k)
         except Exception:
@@ -121,6 +137,25 @@ class Service:
             self.metrics.barks.inc()
         self.metrics.confidence.observe(score)
         self.metrics.loudness.observe(loudness)
+
+    def _track_silence(self, start: datetime, end: datetime, audio: np.ndarray) -> None:
+        """Track digital silence (a muted mic). Real outdoor audio is never this quiet."""
+        if loudness_dbfs(audio) >= MIC_SILENT_DBFS:
+            if self._silence_announced and self._last_sound is not None:
+                emit(
+                    "mic_sound_resumed",
+                    silent_seconds=round((start - self._last_sound).total_seconds(), 1),
+                )
+            self._last_sound, self._silence_announced = end, False
+            self.metrics.mic_silent.set(0)
+            return
+        if self._last_sound is None:
+            self._last_sound = start  # silent since startup: count from the first window
+        silent = end - self._last_sound
+        self.metrics.mic_silent.set(silent.total_seconds())
+        if silent >= MIC_SILENT_EVENT and not self._silence_announced:
+            self._silence_announced = True
+            emit("mic_silent", since=iso(self._last_sound))
 
     def on_capture_timeout(self) -> None:
         # The heartbeat only advances in on_window, so a dead mic stops it (alerting watches it).
@@ -159,11 +194,12 @@ class Service:
     ) -> list[Episode]:
         """Drop episodes the lookback may have cut short.
 
-        - One starting right at the cutoff may be the tail of a longer run.
+        - One starting near the cutoff may be the tail of a longer run, or (intermittent rule)
+          may have lost windows that would have started it earlier.
         - One overlapping an already-saved episode with a different ID is part of that
           (earlier, longer or merged) episode.
         """
-        margin = timedelta(seconds=self.rules.max_gap_seconds + self.s.window_seconds)
+        margin = timedelta(seconds=lookback_margin_seconds(self.rules, self.s.window_seconds))
         saved = [
             e for e in self.log.episodes_between(cutoff - timedelta(days=2), now) if e.end >= cutoff
         ]
@@ -245,6 +281,8 @@ class Service:
                 end=iso(e.end),
                 duration_seconds=round(e.duration_seconds, 1),
                 barking_bursts_estimated=e.bark_count,
+                barking_minutes=e.barking_minutes,
+                triggers=list(e.triggers),
                 violation_id=owner.get(e.id),
             )
 

@@ -72,6 +72,7 @@ def _episode_to_json(e: Episode) -> str:
             "longest_gap_seconds": e.longest_gap_seconds,
             "mean_loudness_dbfs": e.mean_loudness_dbfs,
             "merged_from": e.merged_from,
+            "triggers": list(e.triggers),
         }
     )
 
@@ -88,6 +89,7 @@ def _episode_from_json(s: str) -> Episode:
         longest_gap_seconds=d["longest_gap_seconds"],
         mean_loudness_dbfs=d["mean_loudness_dbfs"],
         merged_from=d["merged_from"],
+        triggers=tuple(d.get("triggers", ["continuous"])),  # rows from before triggers existed
     )
 
 

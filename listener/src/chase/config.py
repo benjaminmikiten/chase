@@ -31,6 +31,14 @@ class RuleConfig:
     caveat: str
     addressee: str
     min_loudness_dbfs: float | None = None
+    # Intermittent episodes (both or neither): at least `intermittent_min_minutes` minutes with
+    # barking inside some `intermittent_window_minutes` stretch. Off when unset.
+    intermittent_window_minutes: float | None = None
+    intermittent_min_minutes: int | None = None
+
+    @property
+    def intermittent(self) -> bool:
+        return self.intermittent_window_minutes is not None
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,11 @@ class Settings:
 
 
 _RULE_KEYS = {f.name for f in fields(RuleConfig)}
+_OPTIONAL_RULE_KEYS = {
+    "min_loudness_dbfs",
+    "intermittent_window_minutes",
+    "intermittent_min_minutes",
+}
 _SETTING_KEYS = {f.name for f in fields(Settings)} - {"rules"}
 _PATH_KEYS = {"data_dir", "model_path", "class_map_path"}
 
@@ -72,7 +85,7 @@ def _build_rules(data: dict[str, Any], source: str) -> RuleConfig:
     unknown = set(data) - _RULE_KEYS
     if unknown:
         raise ConfigError(f"{source}: unknown rule key(s): {', '.join(sorted(unknown))}")
-    missing = {f.name for f in fields(RuleConfig)} - {"min_loudness_dbfs"} - set(data)
+    missing = _RULE_KEYS - _OPTIONAL_RULE_KEYS - set(data)
     if missing:
         raise ConfigError(f"{source}: missing rule key(s): {', '.join(sorted(missing))}")
     rc = RuleConfig(**data)
@@ -90,6 +103,16 @@ def _validate_rules(rc: RuleConfig) -> None:
         raise ConfigError("min_separation_minutes must be >= 0")
     if not isinstance(rc.episodes_per_window, int) or rc.episodes_per_window < 1:
         raise ConfigError("episodes_per_window must be an integer >= 1")
+    w, n = rc.intermittent_window_minutes, rc.intermittent_min_minutes
+    if (w is None) != (n is None):
+        raise ConfigError(
+            "set both intermittent_window_minutes and intermittent_min_minutes, or neither"
+        )
+    if w is not None and n is not None:
+        if not isinstance(n, int) or n < 1:
+            raise ConfigError("intermittent_min_minutes must be an integer >= 1")
+        if w <= 0 or n > w:
+            raise ConfigError("intermittent_min_minutes must fit in intermittent_window_minutes")
 
 
 def load_preset(path: Path) -> RuleConfig:

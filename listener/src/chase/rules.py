@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from statistics import fmean
 
 from chase.config import RuleConfig
-from chase.model import BarkWindow, Episode, RunStatus, Violation
+from chase.model import BarkWindow, Episode, RunStatus, Violation, minute_of
 
 _ID_FORMAT = "%Y%m%dT%H%M%SZ"
 
@@ -94,7 +94,9 @@ def barking_seconds(windows: list[BarkWindow]) -> float:
     return total + (seg_end - seg_start).total_seconds()
 
 
-def _make_episode(windows: list[BarkWindow], merged_from: int, hop_seconds: float) -> Episode:
+def _make_episode(
+    windows: list[BarkWindow], merged_from: int, hop_seconds: float, triggers: tuple[str, ...]
+) -> Episode:
     gaps = _gaps(windows)
     return Episode(
         id=episode_id(windows[0].start),
@@ -106,32 +108,112 @@ def _make_episode(windows: list[BarkWindow], merged_from: int, hop_seconds: floa
         longest_gap_seconds=max(gaps, default=0.0),
         mean_loudness_dbfs=fmean(w.loudness_dbfs for w in windows),
         merged_from=merged_from,
+        triggers=triggers,
     )
+
+
+CONTINUOUS = "continuous"
+INTERMITTENT = "intermittent"
+
+# A stretch of barking that meets one rule: (start, end, rule).
+_Span = tuple[datetime, datetime, str]
+
+
+def _continuous_spans(ws: list[BarkWindow], rules: RuleConfig) -> list[_Span]:
+    min_len = timedelta(minutes=rules.episode_min_minutes)
+    return [
+        (r[0].start, _end(r), CONTINUOUS)
+        for r in _runs(ws, rules.max_gap_seconds)
+        if _end(r) - r[0].start >= min_len
+    ]
+
+
+def _intermittent_spans(ws: list[BarkWindow], rules: RuleConfig) -> list[_Span]:
+    """Stretches where some window of W clock minutes holds at least N minutes with barking.
+
+    Each window is anchored on a barking minute m and covers minutes [m, m + W). When it holds
+    N or more barking minutes, the span runs from its first barking window to the end of its
+    last one. Minutes are UTC clock minutes, so the result depends only on the log.
+    """
+    if not rules.intermittent or not ws:
+        return []
+    assert rules.intermittent_window_minutes is not None
+    assert rules.intermittent_min_minutes is not None
+    width = rules.intermittent_window_minutes
+    need = rules.intermittent_min_minutes
+    by_minute: dict[int, list[BarkWindow]] = {}
+    for w in ws:
+        by_minute.setdefault(minute_of(w.start), []).append(w)
+    minutes = sorted(by_minute)
+    spans: list[_Span] = []
+    j = 0  # minutes[i:j] are the barking minutes inside [minutes[i], minutes[i] + width)
+    for i, m in enumerate(minutes):
+        j = max(j, i)
+        while j < len(minutes) and minutes[j] < m + width:
+            j += 1
+        if j - i >= need:
+            spans.append((by_minute[m][0].start, _end(by_minute[minutes[j - 1]]), INTERMITTENT))
+    return spans
 
 
 def find_episodes(
     windows: Sequence[BarkWindow], rules: RuleConfig, hop_seconds: float
 ) -> list[Episode]:
-    ws = _normalize(windows)
-    min_len = timedelta(minutes=rules.episode_min_minutes)
-    qualifying = [r for r in _runs(ws, rules.max_gap_seconds) if _end(r) - r[0].start >= min_len]
+    """Episodes: stretches meeting the continuous rule, or the intermittent rule when it's on.
 
-    # Merge qualifying runs closer together than min_separation_minutes. A merged episode spans
-    # both runs and includes every window between them.
-    separation = timedelta(minutes=rules.min_separation_minutes)
-    groups: list[list[list[BarkWindow]]] = []
-    for run in qualifying:
-        if groups and run[0].start - _end(groups[-1][-1]) < separation:
-            groups[-1].append(run)
+    Spans that overlap form one bout. Bouts closer together than `min_separation_minutes` merge
+    into one episode that includes every window between them (`merged_from` counts the bouts).
+    """
+    ws = _normalize(windows)
+    spans = sorted(_continuous_spans(ws, rules) + _intermittent_spans(ws, rules))
+
+    bouts: list[tuple[datetime, datetime, set[str]]] = []
+    for start, end, rule in spans:
+        if bouts and start <= bouts[-1][1]:
+            bouts[-1] = (bouts[-1][0], max(bouts[-1][1], end), bouts[-1][2] | {rule})
         else:
-            groups.append([run])
+            bouts.append((start, end, {rule}))
+
+    separation = timedelta(minutes=rules.min_separation_minutes)
+    groups: list[list[tuple[datetime, datetime, set[str]]]] = []
+    for bout in bouts:
+        if groups and bout[0] - max(b[1] for b in groups[-1]) < separation:
+            groups[-1].append(bout)
+        else:
+            groups.append([bout])
 
     episodes: list[Episode] = []
     for group in groups:
-        start, end = group[0][0].start, _end(group[-1])
+        start, end = group[0][0], max(b[1] for b in group)
         span = [w for w in ws if start <= w.start and w.end <= end]
-        episodes.append(_make_episode(span, len(group), hop_seconds))
+        triggers = tuple(r for r in (CONTINUOUS, INTERMITTENT) if any(r in b[2] for b in group))
+        episodes.append(_make_episode(span, len(group), hop_seconds, triggers))
     return episodes
+
+
+def settle_seconds(rules: RuleConfig) -> float:
+    """How long after an episode's end it may still grow or merge with later barking.
+
+    Continuous: until the gap rule ends the run and the separation time passes. Intermittent: a
+    window anchored before end + separation only qualifies once its W minutes are over, and the
+    minute rounding can add up to one more minute.
+    """
+    settle = max(rules.max_gap_seconds, rules.min_separation_minutes * 60)
+    if rules.intermittent_window_minutes is not None:
+        settle = max(
+            settle, (rules.min_separation_minutes + rules.intermittent_window_minutes + 1) * 60
+        )
+    return settle
+
+
+def lookback_margin_seconds(rules: RuleConfig, window_seconds: float) -> float:
+    """Episodes starting this close to the lookback edge may have lost their beginning."""
+    margin = rules.max_gap_seconds + window_seconds
+    if rules.intermittent_window_minutes is not None:
+        margin = max(
+            margin, (rules.min_separation_minutes + rules.intermittent_window_minutes + 1) * 60
+        )
+    return margin
 
 
 def finalized(
@@ -142,10 +224,10 @@ def finalized(
 ) -> list[Episode]:
     """Episodes that can no longer grow or merge with later barking.
 
-    An episode is final once the settle time has passed AND no run still in progress started
+    An episode is final once `settle_seconds` has passed AND no run still in progress started
     within `min_separation_minutes` of its end (that run could still qualify and merge).
     """
-    settle = timedelta(seconds=max(rules.max_gap_seconds, rules.min_separation_minutes * 60))
+    settle = timedelta(seconds=settle_seconds(rules))
     separation = timedelta(minutes=rules.min_separation_minutes)
     return [
         e

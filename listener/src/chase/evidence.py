@@ -86,6 +86,8 @@ def write_episode(
         "longest_gap_seconds": episode.longest_gap_seconds,
         "mean_loudness_dbfs": episode.mean_loudness_dbfs,
         "merged_from": episode.merged_from,
+        "barking_minutes": episode.barking_minutes,
+        "triggers": list(episode.triggers),
         "windows": [
             {
                 "start": iso(w.start),
